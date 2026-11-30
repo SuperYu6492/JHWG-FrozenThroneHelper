@@ -1,0 +1,6 @@
+{
+  "name": "冰封王座路线规划助手",
+  "description": "几何王国冰封王座纯前端辅助工具：双图自动拼接、部落标定、可控绕路规划与实时得分预测导出。",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
