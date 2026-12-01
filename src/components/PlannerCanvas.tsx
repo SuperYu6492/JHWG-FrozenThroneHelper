@@ -24,9 +24,15 @@ import { useViewportTransform } from '../hooks/useViewportTransform';
 import { GridTransform } from '../utils/imageStitcher';
 import {
   CalloutLayoutInput,
+  buildArrowheadInnerPathD,
   buildArrowheadPathD,
+  buildMidChevronPathD,
+  buildOrderedVisiblePlans,
+  buildTraversedHexStyleMap,
+  getEffectiveArrowPull,
   getRouteVisualMetrics,
   resolveCalloutLayouts,
+  sampleRouteDirectionalMarks,
 } from '../utils/routeLayout';
 import { MapNodesLayer } from './MapNodesLayer';
 import { PlannerHud } from './PlannerHud';
@@ -281,26 +287,15 @@ export const PlannerCanvas: React.FC<PlannerCanvasProps> = ({
   );
 
   const visiblePlans = useMemo(
-    () =>
-      Object.values(plans).filter((p) => {
-        if (p.legs.length === 0) return false;
-        return effectiveShowAllTribes ? true : p.tribeId === activeTribeId;
-      }),
+    () => buildOrderedVisiblePlans(plans, activeTribeId, effectiveShowAllTribes),
     [plans, effectiveShowAllTribes, activeTribeId],
   );
 
   // Connected friendly hex tiles (path + target occupancy + adjacent bridges), dimmed if base is lost
-  const traversedHexStyle = useMemo(() => {
-    const map = new Map<string, { color: string; lost: boolean }>();
-    const ordered = [...visiblePlans].sort((a, b) =>
-      a.tribeId === activeTribeId ? 1 : b.tribeId === activeTribeId ? -1 : 0,
-    );
-    ordered.forEach((p) => {
-      const col = tribes[p.tribeId]?.color || '#38BDF8';
-      p.connectedHexKeys.forEach((k) => map.set(k, { color: col, lost: p.lostOwnBase }));
-    });
-    return map;
-  }, [visiblePlans, tribes, activeTribeId]);
+  const traversedHexStyle = useMemo(
+    () => buildTraversedHexStyleMap(visiblePlans, tribes),
+    [visiblePlans, tribes],
+  );
 
   const previewHexSet = useMemo(() => {
     const s = new Set<string>();
@@ -312,12 +307,8 @@ export const PlannerCanvas: React.FC<PlannerCanvasProps> = ({
 
   // Shared SVG geometry & collision-avoided note callout layout
   const { renderedTribeLegs, resolvedCallouts } = useMemo(() => {
-    const orderedPlans = [...visiblePlans].sort((a, b) =>
-      a.tribeId === activeTribeId ? 1 : b.tribeId === activeTribeId ? -1 : 0,
-    );
-
     const calloutInputs: CalloutLayoutInput[] = [];
-    const tribeGroups = orderedPlans.map((plan) => {
+    const tribeGroups = visiblePlans.map((plan) => {
       const col = tribes[plan.tribeId]?.color || '#38BDF8';
       const isActive = plan.tribeId === activeTribeId;
       const legItems = plan.legs
@@ -325,6 +316,19 @@ export const PlannerCanvas: React.FC<PlannerCanvasProps> = ({
           const mappedPts = leg.points.map(toWorld);
           const pathData = buildRoundedSvgPath(mappedPts);
           if (!pathData.d) return null;
+          const startEntityId = CELL_TO_ENTITY.get(keyOf(leg.fromCell));
+          const { totalLen, chevrons } = sampleRouteDirectionalMarks(
+            mappedPts,
+            gt.scale,
+            startEntityId,
+            leg.targetId,
+          );
+          const arrowPull = getEffectiveArrowPull(
+            leg.targetId,
+            totalLen,
+            metrics.arrowSize,
+            gt.scale,
+          );
           if (leg.note?.trim()) {
             calloutInputs.push({
               id: `${plan.tribeId}:${leg.stepUid}`,
@@ -333,7 +337,7 @@ export const PlannerCanvas: React.FC<PlannerCanvasProps> = ({
               color: col,
             });
           }
-          return { leg, pathData };
+          return { leg, pathData, chevrons, arrowPull };
         })
         .filter((x): x is NonNullable<typeof x> => x !== null);
       return { plan, col, isActive, legItems };
@@ -348,7 +352,7 @@ export const PlannerCanvas: React.FC<PlannerCanvasProps> = ({
       renderedTribeLegs: tribeGroups,
       resolvedCallouts: resolveCalloutLayouts(prioritizedCallouts, worldW, worldH, gt.scale),
     };
-  }, [visiblePlans, activeTribeId, tribes, toWorld, worldW, worldH, gt.scale]);
+  }, [visiblePlans, activeTribeId, tribes, toWorld, worldW, worldH, gt.scale, metrics.arrowSize]);
 
   const activeInfo = tribes[activeTribeId];
   const activeBase = BASES.find((b) => b.id === activeTribeId);
@@ -453,11 +457,28 @@ export const PlannerCanvas: React.FC<PlannerCanvasProps> = ({
 
           {/* 2. Real-time Hover Preview Route */}
           {hoverPreview && hoverPreview.points.length >= 2 && (
-            <g pointerEvents="none" opacity={0.88}>
+            <g pointerEvents="none" opacity={0.9}>
               {(() => {
                 const mappedPts = hoverPreview.points.map(toWorld);
                 const { d, tip, angle } = buildRoundedSvgPath(mappedPts);
                 if (!d) return null;
+                const startEntityId =
+                  hoverPreview.pathCells.length > 0
+                    ? CELL_TO_ENTITY.get(keyOf(hoverPreview.pathCells[0]))
+                    : undefined;
+                const targetEntityId = hoveredEntity || undefined;
+                const { totalLen, chevrons } = sampleRouteDirectionalMarks(
+                  mappedPts,
+                  s,
+                  startEntityId,
+                  targetEntityId,
+                );
+                const previewPull = getEffectiveArrowPull(
+                  targetEntityId,
+                  totalLen,
+                  metrics.previewArrowSize,
+                  s,
+                );
                 const deg = (angle * 180) / Math.PI;
                 const dash =
                   routeMode === 'direct'
@@ -483,13 +504,31 @@ export const PlannerCanvas: React.FC<PlannerCanvasProps> = ({
                       strokeLinejoin="round"
                       strokeDasharray={dash}
                     />
+                    {chevrons.map((ch, cIdx) => (
+                      <g
+                        key={`pv-ch-${cIdx}`}
+                        transform={`translate(${ch.x}, ${ch.y}) rotate(${(ch.angle * 180) / Math.PI})`}
+                      >
+                        <path
+                          d={buildMidChevronPathD(metrics.chevronSize * 0.9)}
+                          fill="rgba(255,255,255,0.9)"
+                          stroke="#050b14"
+                          strokeWidth={metrics.chevronStrokeWidth * 0.9}
+                          strokeLinejoin="round"
+                        />
+                      </g>
+                    ))}
                     <g transform={`translate(${tip[0]}, ${tip[1]}) rotate(${deg})`}>
                       <path
-                        d={buildArrowheadPathD(metrics.previewArrowSize, metrics.previewArrowPull)}
+                        d={buildArrowheadPathD(metrics.previewArrowSize, previewPull)}
                         fill={activeColor}
                         stroke="#050b14"
                         strokeWidth={metrics.previewArrowStrokeWidth}
                         strokeLinejoin="round"
+                      />
+                      <path
+                        d={buildArrowheadInnerPathD(metrics.previewArrowSize, previewPull)}
+                        fill="rgba(255,255,255,0.36)"
                       />
                     </g>
                   </>
@@ -505,7 +544,7 @@ export const PlannerCanvas: React.FC<PlannerCanvasProps> = ({
                 key={plan.tribeId}
                 opacity={plan.lostOwnBase ? 0.35 : isActive ? 1 : 0.85}
               >
-                {legItems.map(({ leg, pathData }) => {
+                {legItems.map(({ leg, pathData, chevrons, arrowPull }) => {
                   const { d, tip, angle } = pathData;
                   const deg = (angle * 180) / Math.PI;
                   const directDash =
@@ -546,14 +585,46 @@ export const PlannerCanvas: React.FC<PlannerCanvasProps> = ({
                         strokeLinejoin="round"
                         strokeDasharray={directDash}
                       />
+                      {isActive && !plan.lostOwnBase && leg.mode !== 'direct' && (
+                        <path
+                          d={d}
+                          fill="none"
+                          stroke="rgba(255,255,255,0.38)"
+                          strokeWidth={Math.max(2, metrics.innerWidth * 0.38)}
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          strokeDasharray={`${8 * s} ${20 * s}`}
+                          className="animate-route-flow"
+                          style={{ ['--flow-dash-end' as string]: `${-28 * s}` }}
+                        />
+                      )}
+
+                      {chevrons.map((ch, cIdx) => (
+                        <g
+                          key={`ch-${leg.stepUid}-${cIdx}`}
+                          transform={`translate(${ch.x}, ${ch.y}) rotate(${(ch.angle * 180) / Math.PI})`}
+                        >
+                          <path
+                            d={buildMidChevronPathD(metrics.chevronSize)}
+                            fill="rgba(255,255,255,0.94)"
+                            stroke="#050b14"
+                            strokeWidth={metrics.chevronStrokeWidth}
+                            strokeLinejoin="round"
+                          />
+                        </g>
+                      ))}
 
                       <g transform={`translate(${tip[0]}, ${tip[1]}) rotate(${deg})`}>
                         <path
-                          d={buildArrowheadPathD(metrics.arrowSize, metrics.arrowPull)}
+                          d={buildArrowheadPathD(metrics.arrowSize, arrowPull)}
                           fill={col}
                           stroke="#050b14"
                           strokeWidth={metrics.arrowStrokeWidth}
                           strokeLinejoin="round"
+                        />
+                        <path
+                          d={buildArrowheadInnerPathD(metrics.arrowSize, arrowPull)}
+                          fill="rgba(255,255,255,0.38)"
                         />
                       </g>
 
@@ -761,7 +832,11 @@ export const PlannerCanvas: React.FC<PlannerCanvasProps> = ({
 
       {/* Non-intrusive Top-Center Hover Preview & Conflict Bar */}
       {(hoverPreview || globalConflicts.length > 0) && (
-        <div className="pointer-events-none absolute left-1/2 top-3 z-20 hidden -translate-x-1/2 sm:flex max-w-[60%] items-center gap-2 rounded-xl border border-slate-700/80 bg-[#0a131f]/90 px-3 py-1.5 text-xs shadow-lg backdrop-blur-md">
+        <div
+          className={`pointer-events-none absolute top-3 z-20 flex max-w-[46%] sm:max-w-[56%] items-center gap-1.5 sm:gap-2 rounded-xl border border-slate-700/80 bg-[#0a131f]/90 px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs shadow-lg backdrop-blur-md right-3 sm:right-auto sm:left-1/2 sm:-translate-x-1/2 ${
+            hoverPreview ? 'hidden sm:flex' : 'flex'
+          }`}
+        >
           {hoverPreview ? (
             <>
               <span className="font-semibold text-slate-100 whitespace-nowrap">
@@ -786,7 +861,7 @@ export const PlannerCanvas: React.FC<PlannerCanvasProps> = ({
             </>
           ) : (
             <span className="truncate font-medium text-amber-300">
-              存在跨部落同点路线冲突：{globalConflicts.map((g) => getEntityLabel(g.nodeId, tribes)).join('、')}
+              路线冲突：{globalConflicts.map((g) => getEntityLabel(g.nodeId, tribes)).join('、')}
             </span>
           )}
         </div>

@@ -31,3 +31,16 @@
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
+@keyframes tacticalRouteFlow {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: var(--flow-dash-end, -28);
+  }
+}
+
+.animate-route-flow {
+  animation: tacticalRouteFlow 1.15s linear infinite;
+}

@@ -13,6 +13,7 @@ import {
   detectPathConflicts,
   getOtherTribeOccupiedIds,
   keyOf,
+  wouldMoveViolateBranchAnchor,
 } from '../data/frozenMap';
 import { DetectedTribeHint } from '../utils/imageStitcher';
 
@@ -57,10 +58,11 @@ export function createEmptyRoutes(): Record<string, RouteStep[]> {
   return out;
 }
 
-function normalizeTribes(raw: unknown, fallbackActiveId: string): Record<string, TribeInfo> {
+function normalizeTribes(raw: unknown, fallbackMineId: string): Record<string, TribeInfo> {
   const base = createInitialTribes();
   if (!raw || typeof raw !== 'object') return base;
   const rec = raw as Record<string, Partial<TribeInfo>>;
+  const hasExplicitMine = BASES.some((b) => rec[b.id]?.isMine === true);
   BASES.forEach((b) => {
     const item = rec[b.id];
     if (item && typeof item === 'object') {
@@ -68,10 +70,14 @@ function normalizeTribes(raw: unknown, fallbackActiveId: string): Record<string,
         id: b.id,
         name: typeof item.name === 'string' ? item.name : '',
         color: typeof item.color === 'string' && item.color ? item.color : b.defaultColor,
-        isMine: b.id === fallbackActiveId,
+        isMine: hasExplicitMine ? Boolean(item.isMine) : b.id === fallbackMineId,
+        power:
+          typeof item.power === 'number' && Number.isFinite(item.power) && item.power >= 0
+            ? item.power
+            : undefined,
       };
     } else {
-      base[b.id].isMine = b.id === fallbackActiveId;
+      base[b.id].isMine = !hasExplicitMine && b.id === fallbackMineId;
     }
   });
   return base;
@@ -186,6 +192,7 @@ export function usePlannerStore(onEscapeModal?: () => void) {
   const [routeMode, setRouteMode] = useState<RouteMode>(initial.routeMode);
   const [branchAnchorUid, setBranchAnchorUid] = useState<string | null>(null);
   const [presets, setPresets] = useState<(TacticalPreset | null)[]>(loadInitialPresets);
+  const [planLoadSeq, setPlanLoadSeq] = useState<number>(0);
 
   // Conflict & enemy base capture confirmation modal
   const [pendingConflict, setPendingConflict] = useState<{
@@ -199,8 +206,8 @@ export function usePlannerStore(onEscapeModal?: () => void) {
 
   const plans = useMemo(() => computeAllTribePlans(routesByTribe), [routesByTribe]);
   const globalConflicts = useMemo(
-    () => detectGlobalGridConflicts(routesByTribe),
-    [routesByTribe],
+    () => detectGlobalGridConflicts(routesByTribe, plans),
+    [routesByTribe, plans],
   );
 
   // Keep refs to avoid recreating action callbacks on every route edit
@@ -249,25 +256,15 @@ export function usePlannerStore(onEscapeModal?: () => void) {
 
   const selectActiveTribe = useCallback((id: string) => {
     if (!BASE_MAP[id]) return;
-    setTribes((prev) => {
-      const next: Record<string, TribeInfo> = {};
-      Object.keys(prev).forEach((k) => {
-        next[k] = { ...prev[k], isMine: k === id };
-      });
-      return next;
-    });
     setActiveTribeId(id);
     setBranchAnchorUid(null);
   }, []);
 
   const applyDetectedTribes = useCallback(
     (detected: DetectedTribeHint[]) => {
-      let mineId = activeTribeId;
-      const hasAnyMine = detected.some((d) => d.isMine);
-      if (hasAnyMine) {
-        const found = detected.find((d) => d.isMine);
-        if (found) mineId = found.id;
-      }
+      const detectedMine = detected.find((d) => d.isMine)?.id;
+      const currentMine = Object.values(tribesRef.current).find((t) => t.isMine)?.id || 'b6';
+      const mineId = detectedMine || currentMine;
 
       setTribes((prev) => {
         const next: Record<string, TribeInfo> = { ...prev };
@@ -281,11 +278,20 @@ export function usePlannerStore(onEscapeModal?: () => void) {
         });
         return next;
       });
-      setActiveTribeId(mineId);
+      if (detectedMine) {
+        setActiveTribeId(detectedMine);
+      }
       setBranchAnchorUid(null);
     },
-    [activeTribeId],
+    [],
   );
+
+  const lastStepTsRef = useRef<number>(0);
+  const nextStepTs = useCallback(() => {
+    const now = Date.now();
+    lastStepTsRef.current = now > lastStepTsRef.current ? now : lastStepTsRef.current + 1;
+    return lastStepTsRef.current;
+  }, []);
 
   const updateTribe = useCallback((id: string, patch: Partial<TribeInfo>) => {
     setTribes((prev) => ({
@@ -294,12 +300,28 @@ export function usePlannerStore(onEscapeModal?: () => void) {
     }));
   }, []);
 
-  const setMineTribe = useCallback(
-    (id: string) => {
-      selectActiveTribe(id);
-    },
-    [selectActiveTribe],
-  );
+  const fillTribeNameIfEmpty = useCallback((id: string, name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    setTribes((prev) => {
+      if (prev[id]?.name?.trim()) return prev;
+      return {
+        ...prev,
+        [id]: { ...prev[id], name: trimmed },
+      };
+    });
+  }, []);
+
+  const setMineTribe = useCallback((id: string) => {
+    if (!BASE_MAP[id]) return;
+    setTribes((prev) => {
+      const next: Record<string, TribeInfo> = {};
+      Object.keys(prev).forEach((k) => {
+        next[k] = { ...prev[k], isMine: k === id };
+      });
+      return next;
+    });
+  }, []);
 
   const removeStep = useCallback(
     (uid: string) => {
@@ -318,13 +340,14 @@ export function usePlannerStore(onEscapeModal?: () => void) {
   );
 
   const moveStep = useCallback(
-    (uid: string, direction: 'up' | 'down') => {
+    (uid: string, direction: 'up' | 'down'): boolean => {
       const curRoutes = routesRef.current;
       const currentSteps = curRoutes[activeTribeId] || [];
       const idx = currentSteps.findIndex((s) => s.uid === uid);
-      if (idx === -1) return;
+      if (idx === -1) return false;
       const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
-      if (targetIdx < 0 || targetIdx >= currentSteps.length) return;
+      if (targetIdx < 0 || targetIdx >= currentSteps.length) return false;
+      if (wouldMoveViolateBranchAnchor(currentSteps, uid, direction)) return false;
       const nextList = [...currentSteps];
       const [moved] = nextList.splice(idx, 1);
       nextList.splice(targetIdx, 0, moved);
@@ -332,6 +355,7 @@ export function usePlannerStore(onEscapeModal?: () => void) {
         ...curRoutes,
         [activeTribeId]: nextList,
       });
+      return true;
     },
     [activeTribeId, commitRoutes],
   );
@@ -378,6 +402,7 @@ export function usePlannerStore(onEscapeModal?: () => void) {
         cell: resolvedCell,
         anchorUid: branchAnchorUid || undefined,
         mode: routeMode,
+        createdAt: nextStepTs(),
       };
 
       if (routeMode === 'grid') {
@@ -416,7 +441,7 @@ export function usePlannerStore(onEscapeModal?: () => void) {
       });
       setBranchAnchorUid(null);
     },
-    [activeTribeId, branchAnchorUid, routeMode, commitRoutes],
+    [activeTribeId, branchAnchorUid, routeMode, commitRoutes, nextStepTs],
   );
 
   const selectWaypointHex = useCallback(
@@ -439,6 +464,7 @@ export function usePlannerStore(onEscapeModal?: () => void) {
         cell,
         anchorUid: branchAnchorUid || undefined,
         mode: routeMode,
+        createdAt: nextStepTs(),
       };
 
       if (routeMode === 'grid') {
@@ -471,7 +497,7 @@ export function usePlannerStore(onEscapeModal?: () => void) {
       });
       setBranchAnchorUid(null);
     },
-    [activeTribeId, branchAnchorUid, routeMode, commitRoutes],
+    [activeTribeId, branchAnchorUid, routeMode, commitRoutes, nextStepTs],
   );
 
   const confirmConflictResolution = useCallback(() => {
@@ -496,12 +522,12 @@ export function usePlannerStore(onEscapeModal?: () => void) {
     });
 
     const curSteps = nextRoutes[activeTribeId] || [];
-    nextRoutes[activeTribeId] = [...curSteps, newStep];
+    nextRoutes[activeTribeId] = [...curSteps, { ...newStep, createdAt: nextStepTs() }];
 
     commitRoutes(nextRoutes);
     setPendingConflict(null);
     setBranchAnchorUid(null);
-  }, [pendingConflict, activeTribeId, commitRoutes]);
+  }, [pendingConflict, activeTribeId, commitRoutes, nextStepTs]);
 
   const confirmRemoveStep = useCallback(() => {
     if (!pendingRemoveStep) return;
@@ -549,6 +575,7 @@ export function usePlannerStore(onEscapeModal?: () => void) {
     commitRoutes(createEmptyRoutes());
     setTribes(createInitialTribes());
     setActiveTribeId('b6');
+    setPlanLoadSeq((v) => v + 1);
   }, [commitRoutes]);
 
   const savePreset = useCallback(
@@ -591,10 +618,14 @@ export function usePlannerStore(onEscapeModal?: () => void) {
       if (keepCurrentTribeNames) {
         const curTribes = tribesRef.current;
         BASES.forEach((b) => {
-          if (curTribes[b.id]?.name) {
+          if (curTribes[b.id]?.name || curTribes[b.id]?.power !== undefined) {
             normalized[b.id] = {
               ...normalized[b.id],
-              name: curTribes[b.id].name,
+              name: curTribes[b.id]?.name || normalized[b.id].name,
+              power:
+                curTribes[b.id]?.power !== undefined
+                  ? curTribes[b.id].power
+                  : normalized[b.id].power,
             };
           }
         });
@@ -605,6 +636,7 @@ export function usePlannerStore(onEscapeModal?: () => void) {
       setRoutesByTribe(nextRoutes);
       setActiveTribeId(p.activeTribeId);
       setBranchAnchorUid(null);
+      setPlanLoadSeq((v) => v + 1);
     },
     [presets],
   );
@@ -651,6 +683,7 @@ export function usePlannerStore(onEscapeModal?: () => void) {
         setRoutesByTribe(nextRoutes);
         setActiveTribeId(activeId);
         setBranchAnchorUid(null);
+        setPlanLoadSeq((v) => v + 1);
         return true;
       } catch {
         return false;
@@ -722,9 +755,11 @@ export function usePlannerStore(onEscapeModal?: () => void) {
     pendingRemoveStep,
     setPendingRemoveStep,
     presets,
+    planLoadSeq,
     selectActiveTribe,
     applyDetectedTribes,
     updateTribe,
+    fillTribeNameIfEmpty,
     setMineTribe,
     removeStep,
     moveStep,

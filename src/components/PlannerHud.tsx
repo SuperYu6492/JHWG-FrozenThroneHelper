@@ -1,6 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import { ChevronDown, ChevronUp, LocateFixed, Minus, Plus } from 'lucide-react';
-import { BASES, TribeInfo, TribePlanResult } from '../data/frozenMap';
+import {
+  BASES,
+  TribeInfo,
+  TribePlanResult,
+  compareTribePlans,
+  formatTribePowerTag,
+} from '../data/frozenMap';
 import {
   BaseCastleIcon,
   CrystalShardIcon,
@@ -53,7 +59,7 @@ export const PlannerHud: React.FC<PlannerHudProps> = ({
           info: tribes[p.tribeId],
           base: BASES.find((b) => b.id === p.tribeId)!,
         }))
-        .sort((a, b) => b.plan.score - a.plan.score),
+        .sort((a, b) => compareTribePlans(a.plan, b.plan, tribes)),
     [plans, tribes],
   );
 
@@ -81,13 +87,10 @@ export const PlannerHud: React.FC<PlannerHudProps> = ({
           <div className="flex items-center gap-1.5 shrink-0">
             <span
               className="font-mono-num text-sm font-extrabold"
-              style={{ color: activePlan?.lostOwnBase ? '#fb7185' : activeColor }}
+              style={{ color: activePlan?.lostOwnBase ? '#94a3b8' : activeColor }}
             >
               {activePlan?.score ?? 10} 分
             </span>
-            {activePlan?.lostOwnBase && (
-              <span className="text-[10px] font-semibold text-rose-400">失守</span>
-            )}
             {scoreExpanded ? (
               <ChevronUp className="h-3.5 w-3.5 text-slate-400" />
             ) : (
@@ -124,6 +127,7 @@ export const PlannerHud: React.FC<PlannerHudProps> = ({
                 {rankRows.map((row, idx) => {
                   const col = row.info?.color || row.base.defaultColor;
                   const nm = row.info?.name?.trim() || `${row.base.pos}大本营`;
+                  const pwrTag = formatTribePowerTag(row.info?.power);
                   const isCur = row.base.id === activeTribeId;
                   return (
                     <button
@@ -141,15 +145,20 @@ export const PlannerHud: React.FC<PlannerHudProps> = ({
                           style={{ backgroundColor: col }}
                         />
                         <span className="truncate font-medium">{nm}</span>
+                        {pwrTag && (
+                          <span className="shrink-0 font-mono-num text-[10px] text-slate-400">
+                            {pwrTag}
+                          </span>
+                        )}
                         {row.info?.isMine && (
                           <CurrentPinIcon className="h-3 w-3 shrink-0 text-emerald-400" />
                         )}
                       </div>
                       <span
                         className="font-mono-num font-bold shrink-0"
-                        style={{ color: row.plan.lostOwnBase ? '#fb7185' : col }}
+                        style={{ color: row.plan.lostOwnBase ? '#94a3b8' : col }}
                       >
-                        {row.plan.lostOwnBase ? '0 (失守)' : row.plan.score}
+                        {row.plan.score}
                       </span>
                     </button>
                   );

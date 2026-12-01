@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { AlertTriangle, ShieldAlert, X } from 'lucide-react';
 import {
   BASE_MAP,
@@ -27,7 +27,26 @@ export const ConflictModal: React.FC<ConflictModalProps> = ({
   onCancel,
   onConfirm,
 }) => {
-  if (!open || (!targetBaseId && conflicts.length === 0)) return null;
+  const isVisible = open && (Boolean(targetBaseId) || conflicts.length > 0);
+
+  useEffect(() => {
+    if (!isVisible) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onCancel();
+      } else if (e.key === 'Enter') {
+        const target = e.target as HTMLElement | null;
+        if (target?.tagName === 'BUTTON') return;
+        e.preventDefault();
+        onConfirm();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isVisible, onCancel, onConfirm]);
+
+  if (!isVisible) return null;
 
   const grouped = new Map<string, PathConflictItem[]>();
   conflicts.forEach((c) => {
@@ -95,7 +114,7 @@ export const ConflictModal: React.FC<ConflictModalProps> = ({
                 <span>目标：{targetBaseName}</span>
               </div>
               <p className="text-[11px] leading-relaxed text-amber-200/90">
-                攻占其他部落大本营后，对方部落所有总积分将直接归零（失守），我方大本营积分 +10 分。
+                攻占其他部落大本营后，对方部落所有总积分将直接归零，我方大本营积分 +10 分。
               </p>
             </div>
           )}

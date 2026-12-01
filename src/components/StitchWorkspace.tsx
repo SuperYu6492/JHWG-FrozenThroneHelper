@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
@@ -13,7 +13,8 @@ import {
   Sparkles,
   Upload,
 } from 'lucide-react';
-import { BASES, NODES } from '../data/frozenMap';
+import { BASES, GRID, NODES, cellXY, hexCornerPoints } from '../data/frozenMap';
+import { SAMPLE_LEFT, SAMPLE_RIGHT } from '../data/sampleScreenshots';
 import {
   GridTransform,
   StitchParams,
@@ -25,6 +26,7 @@ import {
 } from '../utils/imageStitcher';
 
 interface StitchWorkspaceProps {
+  visible?: boolean;
   leftSrc: string | null;
   rightSrc: string | null;
   stitchParams: StitchParams;
@@ -36,10 +38,8 @@ interface StitchWorkspaceProps {
   onSkipToPlanner: () => void;
 }
 
-const SAMPLE_LEFT = `${import.meta.env.BASE_URL}assets/aistudio/ScreenShot_2026-11-29_191120_688_6758156d.png`;
-const SAMPLE_RIGHT = `${import.meta.env.BASE_URL}assets/aistudio/ScreenShot_2026-11-29_191136_959_85e0e606.png`;
-
 export const StitchWorkspace: React.FC<StitchWorkspaceProps> = ({
+  visible = true,
   leftSrc,
   rightSrc,
   stitchParams,
@@ -54,6 +54,7 @@ export const StitchWorkspace: React.FC<StitchWorkspaceProps> = ({
   const [imgB, setImgB] = useState<HTMLImageElement | null>(null);
   const [nudgeStep, setNudgeStep] = useState<1 | 5 | 10>(5);
   const [dragTarget, setDragTarget] = useState<'imageB' | 'grid'>('imageB');
+  const [dragOverSide, setDragOverSide] = useState<'left' | 'right' | null>(null);
   const [showGridOverlay, setShowGridOverlay] = useState(true);
   const [translucentB, setTranslucentB] = useState(false);
   const [comparingA, setComparingA] = useState(false);
@@ -62,6 +63,10 @@ export const StitchWorkspace: React.FC<StitchWorkspaceProps> = ({
 
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const stitchedRef = useRef<HTMLCanvasElement | null>(null);
+  const displayBaseCacheRef = useRef<{
+    key: string;
+    canvas: HTMLCanvasElement;
+  } | null>(null);
   const previewRafRef = useRef<number | null>(null);
   const dragStateRef = useRef<{
     active: boolean;
@@ -72,7 +77,6 @@ export const StitchWorkspace: React.FC<StitchWorkspaceProps> = ({
     scaleRatio: number;
   } | null>(null);
 
-  // Load left & right images when URLs change
   useEffect(() => {
     let cancelled = false;
     if (!leftSrc) {
@@ -109,7 +113,54 @@ export const StitchWorkspace: React.FC<StitchWorkspaceProps> = ({
     };
   }, [rightSrc]);
 
-  // Run auto-alignment once both images are freshly loaded
+  const handleUpload = useCallback(
+    async (side: 'left' | 'right', file: File | undefined) => {
+      if (!file) return;
+      if (!file.type.startsWith('image/')) {
+        setErrorMsg('请选择 PNG / JPG / WebP 等图片文件');
+        return;
+      }
+      setErrorMsg(null);
+      try {
+        const url = await fileToDataUrl(file);
+        if (side === 'left') onImagesChange(url, rightSrc);
+        else onImagesChange(leftSrc, url);
+      } catch {
+        setErrorMsg('读取图片失败，请重试');
+      }
+    },
+    [leftSrc, rightSrc, onImagesChange],
+  );
+
+  // Support Ctrl+V pasting screenshots directly into the stitch tab
+  useEffect(() => {
+    if (!visible) return;
+    const handlePaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+      ) {
+        return;
+      }
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (let i = 0; i < items.length; i++) {
+        if (items[i].type.startsWith('image/')) {
+          const file = items[i].getAsFile();
+          if (file) {
+            e.preventDefault();
+            const targetSide: 'left' | 'right' = !leftSrc ? 'left' : !rightSrc ? 'right' : 'left';
+            void handleUpload(targetSide, file);
+            break;
+          }
+        }
+      }
+    };
+    window.addEventListener('paste', handlePaste);
+    return () => window.removeEventListener('paste', handlePaste);
+  }, [visible, leftSrc, rightSrc, handleUpload]);
+
   const runAutoAlign = (a: HTMLImageElement, b: HTMLImageElement) => {
     setBusy(true);
     setErrorMsg(null);
@@ -119,6 +170,7 @@ export const StitchWorkspace: React.FC<StitchWorkspaceProps> = ({
         onParamsChange(aligned);
         const stitched = renderStitchedCanvas(a, b, aligned);
         stitchedRef.current = stitched;
+        displayBaseCacheRef.current = null;
         const gt = autoCalibrateGridOnCanvas(stitched);
         onGridTransformChange(gt);
       } catch {
@@ -129,7 +181,6 @@ export const StitchWorkspace: React.FC<StitchWorkspaceProps> = ({
     });
   };
 
-  // Re-calibrate only the 23-node grid overlay while preserving current stitchParams
   const runGridAutoCalibrateOnly = () => {
     if (!imgA || !imgB) return;
     setBusy(true);
@@ -147,7 +198,6 @@ export const StitchWorkspace: React.FC<StitchWorkspaceProps> = ({
     });
   };
 
-  // Trigger auto-align whenever a new pair is loaded
   const lastPairRef = useRef<string>('');
   useEffect(() => {
     if (!imgA || !imgB || !leftSrc || !rightSrc) return;
@@ -157,7 +207,7 @@ export const StitchWorkspace: React.FC<StitchWorkspaceProps> = ({
     runAutoAlign(imgA, imgB);
   }, [imgA, imgB, leftSrc, rightSrc]);
 
-  // Coalesce preview canvas redraws with requestAnimationFrame during rapid drags
+  // Cache base stitched bitmap separately from grid overlay so grid calibration skips image compositing
   useEffect(() => {
     if (!imgA || !imgB) return;
     if (previewRafRef.current !== null) {
@@ -165,12 +215,22 @@ export const StitchWorkspace: React.FC<StitchWorkspaceProps> = ({
     }
     previewRafRef.current = requestAnimationFrame(() => {
       previewRafRef.current = null;
-      const displayStitched = renderStitchedCanvas(imgA, imgB, stitchParams, {
-        opacityB: translucentB ? 0.65 : 1,
-        showBoxB: dragTarget === 'imageB' || translucentB,
-      });
-      if (!translucentB && dragTarget !== 'imageB') {
-        stitchedRef.current = displayStitched;
+      const showBoxB = dragTarget === 'imageB' || translucentB;
+      const opacityB = translucentB ? 0.65 : 1;
+      const baseKey = `${imgA.src.slice(-32)}|${imgB.src.slice(-32)}|${stitchParams.offsetX}|${stitchParams.offsetY}|${stitchParams.scaleB}|${stitchParams.autoTrim}|${opacityB}|${showBoxB}`;
+
+      let displayStitched: HTMLCanvasElement;
+      if (displayBaseCacheRef.current?.key === baseKey) {
+        displayStitched = displayBaseCacheRef.current.canvas;
+      } else {
+        displayStitched = renderStitchedCanvas(imgA, imgB, stitchParams, {
+          opacityB,
+          showBoxB,
+        });
+        displayBaseCacheRef.current = { key: baseKey, canvas: displayStitched };
+        if (!translucentB && dragTarget !== 'imageB') {
+          stitchedRef.current = displayStitched;
+        }
       }
 
       const preview = previewCanvasRef.current;
@@ -192,6 +252,19 @@ export const StitchWorkspace: React.FC<StitchWorkspaceProps> = ({
 
       if (showGridOverlay) {
         ctx.save();
+        ctx.beginPath();
+        GRID.tiles.forEach((cell) => {
+          const [cx, cy] = cellXY(cell);
+          const wx = gridTransform.ox + cx * gridTransform.scale;
+          const wy = gridTransform.oy + cy * gridTransform.scale;
+          const corners = hexCornerPoints(wx, wy, 0.94 * gridTransform.scale);
+          corners.forEach(([px, py], i) => (i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py)));
+          ctx.closePath();
+        });
+        ctx.strokeStyle = 'rgba(125, 211, 252, 0.28)';
+        ctx.lineWidth = Math.max(0.8, 1.1 * gridTransform.scale);
+        ctx.stroke();
+
         BASES.forEach((b) => {
           const x = gridTransform.ox + b.x * gridTransform.scale;
           const y = gridTransform.oy + b.y * gridTransform.scale;
@@ -238,18 +311,6 @@ export const StitchWorkspace: React.FC<StitchWorkspaceProps> = ({
       }
     };
   }, [imgA, imgB, stitchParams, gridTransform, showGridOverlay, comparingA, translucentB, dragTarget]);
-
-  const handleUpload = async (side: 'left' | 'right', file: File | undefined) => {
-    if (!file) return;
-    setErrorMsg(null);
-    try {
-      const url = await fileToDataUrl(file);
-      if (side === 'left') onImagesChange(url, rightSrc);
-      else onImagesChange(leftSrc, url);
-    } catch {
-      setErrorMsg('读取图片失败，请重试');
-    }
-  };
 
   const handleLoadSamples = () => {
     setErrorMsg(null);
@@ -298,7 +359,11 @@ export const StitchWorkspace: React.FC<StitchWorkspaceProps> = ({
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = previewCanvasRef.current;
     if (!canvas) return;
-    canvas.setPointerCapture(e.pointerId);
+    try {
+      canvas.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic pointer errors
+    }
     const rect = canvas.getBoundingClientRect();
     const scaleRatio = canvas.width / Math.max(1, rect.width);
     dragStateRef.current = {
@@ -342,19 +407,25 @@ export const StitchWorkspace: React.FC<StitchWorkspaceProps> = ({
     onCompleteStitch(stitched, gridTransform);
   };
 
+  const handleDropZone = (side: 'left' | 'right', e: React.DragEvent<HTMLLabelElement>) => {
+    e.preventDefault();
+    setDragOverSide(null);
+    const file = e.dataTransfer.files?.[0];
+    if (file) void handleUpload(side, file);
+  };
+
   const ready = Boolean(imgA && imgB);
 
   return (
     <div className="h-full overflow-y-auto px-4 py-4 md:px-6 md:py-6">
       <div className="mx-auto max-w-6xl space-y-5">
-        {/* Intro & Quick Actions */}
         <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between border-b border-slate-800/80 pb-4">
           <div>
             <h1 className="text-xl font-bold tracking-tight text-slate-100 sm:text-2xl">
               双图上传与自动拼接对齐
             </h1>
             <p className="mt-1 text-sm text-slate-400">
-              上传左右两张冰封王座截图，自动计算重叠区域并对齐 23 个战略据点坐标。
+              上传、拖入或按 Ctrl+V 粘贴左右两张截图，自动计算重叠区域并对齐 23 个战略据点坐标。
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2.5">
@@ -394,12 +465,24 @@ export const StitchWorkspace: React.FC<StitchWorkspaceProps> = ({
 
         {/* Dual Upload Dropzones */}
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <label className="group relative flex cursor-pointer items-center gap-4 rounded-xl border border-slate-800 bg-[#0f1b29] p-3.5 transition-colors hover:border-sky-500/50">
+          <label
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragOverSide('left');
+            }}
+            onDragLeave={() => setDragOverSide((s) => (s === 'left' ? null : s))}
+            onDrop={(e) => handleDropZone('left', e)}
+            className={`group relative flex cursor-pointer items-center gap-4 rounded-xl border p-3.5 transition-colors ${
+              dragOverSide === 'left'
+                ? 'border-sky-400 bg-sky-500/10'
+                : 'border-slate-800 bg-[#0f1b29] hover:border-sky-500/50'
+            }`}
+          >
             <input
               type="file"
               accept="image/*"
               className="sr-only"
-              onChange={(e) => handleUpload('left', e.target.files?.[0])}
+              onChange={(e) => void handleUpload('left', e.target.files?.[0])}
             />
             <div className="flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-slate-700/80 bg-slate-900">
               {leftSrc ? (
@@ -414,18 +497,30 @@ export const StitchWorkspace: React.FC<StitchWorkspaceProps> = ({
                 {leftSrc && <span className="text-xs font-medium text-emerald-400">已载入</span>}
               </div>
               <p className="mt-0.5 text-xs text-slate-400">
-                点击选择包含左上、左中、左下大本营的截图
+                点击/拖放包含左上、左中、左下大本营的截图
               </p>
             </div>
             <Upload className="h-4 w-4 shrink-0 text-slate-500 group-hover:text-sky-400" />
           </label>
 
-          <label className="group relative flex cursor-pointer items-center gap-4 rounded-xl border border-slate-800 bg-[#0f1b29] p-3.5 transition-colors hover:border-sky-500/50">
+          <label
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragOverSide('right');
+            }}
+            onDragLeave={() => setDragOverSide((s) => (s === 'right' ? null : s))}
+            onDrop={(e) => handleDropZone('right', e)}
+            className={`group relative flex cursor-pointer items-center gap-4 rounded-xl border p-3.5 transition-colors ${
+              dragOverSide === 'right'
+                ? 'border-sky-400 bg-sky-500/10'
+                : 'border-slate-800 bg-[#0f1b29] hover:border-sky-500/50'
+            }`}
+          >
             <input
               type="file"
               accept="image/*"
               className="sr-only"
-              onChange={(e) => handleUpload('right', e.target.files?.[0])}
+              onChange={(e) => void handleUpload('right', e.target.files?.[0])}
             />
             <div className="flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-slate-700/80 bg-slate-900">
               {rightSrc ? (
@@ -440,7 +535,7 @@ export const StitchWorkspace: React.FC<StitchWorkspaceProps> = ({
                 {rightSrc && <span className="text-xs font-medium text-emerald-400">已载入</span>}
               </div>
               <p className="mt-0.5 text-xs text-slate-400">
-                点击选择包含右上、右中、右下大本营的截图
+                点击/拖放包含右上、右中、右下大本营的截图
               </p>
             </div>
             <Upload className="h-4 w-4 shrink-0 text-slate-500 group-hover:text-sky-400" />
@@ -450,7 +545,6 @@ export const StitchWorkspace: React.FC<StitchWorkspaceProps> = ({
         {/* Stitched Preview + Calibration Controls */}
         {ready ? (
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-[1fr_310px]">
-            {/* Preview Canvas */}
             <div className="flex flex-col rounded-xl border border-slate-800 bg-[#0c1623] p-3">
               <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
                 <span>
@@ -475,10 +569,8 @@ export const StitchWorkspace: React.FC<StitchWorkspaceProps> = ({
               </div>
             </div>
 
-            {/* Calibration Sidebar */}
             <aside className="flex flex-col justify-between gap-4 rounded-xl border border-slate-800 bg-[#0f1b29] p-4">
               <div className="space-y-4">
-                {/* Drag Mode Switch */}
                 <div>
                   <label className="mb-1.5 block text-xs font-semibold text-slate-300">
                     拖动 / 微调对象
@@ -509,7 +601,6 @@ export const StitchWorkspace: React.FC<StitchWorkspaceProps> = ({
                   </div>
                 </div>
 
-                {/* Directional Nudge Pad */}
                 <div>
                   <div className="mb-1.5 flex items-center justify-between">
                     <span className="text-xs font-semibold text-slate-300">像素微调</span>
@@ -587,7 +678,6 @@ export const StitchWorkspace: React.FC<StitchWorkspaceProps> = ({
                   </div>
                 </div>
 
-                {/* Scale Calibration */}
                 <div className="space-y-2.5 border-t border-slate-800 pt-3">
                   <div>
                     <div className="mb-1 flex justify-between text-xs text-slate-300">
@@ -704,7 +794,7 @@ export const StitchWorkspace: React.FC<StitchWorkspaceProps> = ({
         ) : (
           <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 bg-[#0b1420] px-6 py-14 text-center">
             <p className="text-sm font-medium text-slate-300">
-              请先选择左侧与右侧两张冰封王座截图，系统将自动拼接并识别部落阵营颜色与当前位置。
+              请先选择、拖放或粘贴左侧与右侧两张冰封王座截图，系统将自动拼接并识别部落阵营。
             </p>
             <p className="mt-1.5 text-xs text-slate-500">
               提示：两张截图只需保证中间冰封王座区域有所重叠即可，右下角图例遮挡将在合成时自动规避。

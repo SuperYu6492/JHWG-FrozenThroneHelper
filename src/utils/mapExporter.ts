@@ -1,5 +1,6 @@
 import {
   BASES,
+  CELL_TO_ENTITY,
   GRID,
   MAP_CANVAS_SIZE,
   NODES,
@@ -7,14 +8,30 @@ import {
   TribePlanResult,
   buildRoundedSvgPath,
   cellXY,
+  compareTribePlans,
+  formatTribePowerTag,
   getEntityLabel,
   hexCornerPoints,
+  keyOf,
 } from '../data/frozenMap';
+import {
+  BASE_CASTLE_PATH,
+  CRYSTAL_SHARD_PATH,
+  THRONE_BASTION_PATH,
+  TOWER_FORT_PATH,
+} from '../components/MapIcons';
 import { GridTransform } from './imageStitcher';
 import {
   CalloutLayoutInput,
+  buildArrowheadInnerPathD,
+  buildArrowheadPathD,
+  buildMidChevronPathD,
+  buildOrderedVisiblePlans,
+  buildTraversedHexStyleMap,
+  getEffectiveArrowPull,
   getRouteVisualMetrics,
   resolveCalloutLayouts,
+  sampleRouteDirectionalMarks,
 } from './routeLayout';
 
 export type ExportMode = 'pure' | 'scorecard';
@@ -53,24 +70,44 @@ function drawRoundedArrowhead(
   tipY: number,
   angle: number,
   size: number,
+  pull: number,
   color: string,
 ) {
+  const outer = new Path2D(buildArrowheadPathD(size, pull));
+  const inner = new Path2D(buildArrowheadInnerPathD(size, pull));
   ctx.save();
   ctx.translate(tipX, tipY);
   ctx.rotate(angle);
-  ctx.beginPath();
-  const pull = size * 0.58;
-  ctx.moveTo(-pull, 0);
-  ctx.lineTo(-pull - size * 1.24, -size * 0.72);
-  ctx.quadraticCurveTo(-pull - size * 0.78, 0, -pull - size * 1.24, size * 0.72);
-  ctx.closePath();
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
-  ctx.lineWidth = Math.max(3, size * 0.22);
+  ctx.lineWidth = Math.max(3.2, size * 0.22);
   ctx.strokeStyle = '#050b14';
-  ctx.stroke();
+  ctx.stroke(outer);
   ctx.fillStyle = color;
-  ctx.fill();
+  ctx.fill(outer);
+  ctx.fillStyle = 'rgba(255,255,255,0.38)';
+  ctx.fill(inner);
+  ctx.restore();
+}
+
+function drawMidChevron(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  angle: number,
+  size: number,
+  strokeWidth: number,
+) {
+  const path = new Path2D(buildMidChevronPathD(size));
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+  ctx.lineJoin = 'round';
+  ctx.lineWidth = strokeWidth;
+  ctx.strokeStyle = '#050b14';
+  ctx.stroke(path);
+  ctx.fillStyle = 'rgba(255,255,255,0.94)';
+  ctx.fill(path);
   ctx.restore();
 }
 
@@ -108,16 +145,18 @@ export function renderExportCanvas(opts: ExportOptions): HTMLCanvasElement {
   const mapW = Math.round(baseW * outScale);
   const mapH = Math.round(baseH * outScale);
 
-  const visiblePlans = Object.values(plans).filter((p) => {
-    if (p.legs.length === 0) return false;
-    return showAllTribes ? true : p.tribeId === activeTribeId;
-  });
+  const visiblePlans = buildOrderedVisiblePlans(plans, activeTribeId, showAllTribes);
 
-  const plannedTribesList = Object.values(plans).sort((a, b) => b.score - a.score);
+  const plannedTribesList = Object.values(plans).sort((a, b) =>
+    compareTribePlans(a, b, tribes),
+  );
 
   const footerH =
     mode === 'scorecard'
-      ? Math.round(Math.max(150, 96 + Math.ceil(Math.max(1, plannedTribesList.length) / 2) * 34) * (mapW / 1024))
+      ? Math.round(
+          Math.max(150, 96 + Math.ceil(Math.max(1, plannedTribesList.length) / 2) * 34) *
+            (mapW / 1024),
+        )
       : 0;
 
   const out = document.createElement('canvas');
@@ -165,16 +204,7 @@ export function renderExportCanvas(opts: ExportOptions): HTMLCanvasElement {
   }
 
   // 1.5. Semi-transparent highlight on traversed hex tiles
-  const traversedMap = new Map<string, { color: string; lost: boolean }>();
-  const orderedForHex = [...visiblePlans].sort((a, b) =>
-    a.tribeId === activeTribeId ? 1 : b.tribeId === activeTribeId ? -1 : 0,
-  );
-  orderedForHex.forEach((plan) => {
-    const col = tribes[plan.tribeId]?.color || '#38BDF8';
-    plan.connectedHexKeys.forEach((k) => {
-      traversedMap.set(k, { color: col, lost: plan.lostOwnBase });
-    });
-  });
+  const traversedMap = buildTraversedHexStyleMap(visiblePlans, tribes);
 
   traversedMap.forEach(({ color: col, lost }, key) => {
     const [q, s] = key.split(',').map(Number);
@@ -191,6 +221,61 @@ export function renderExportCanvas(opts: ExportOptions): HTMLCanvasElement {
     ctx.stroke();
     ctx.restore();
   });
+
+  // 1.8. Vector board neutral building icons & name+score tags when exported without screenshot
+  if (!stitchedCanvas) {
+    const thronePath = new Path2D(THRONE_BASTION_PATH);
+    const towerPath = new Path2D(TOWER_FORT_PATH);
+    const crystalPath = new Path2D(CRYSTAL_SHARD_PATH);
+    const basePath = new Path2D(BASE_CASTLE_PATH);
+
+    BASES.forEach((base) => {
+      const [bx, by] = toCanvas([base.x, base.y]);
+      const isLost = Boolean(plans[base.id]?.lostOwnBase);
+      ctx.save();
+      ctx.translate(bx - 11.5 * gt.scale, by - 11.5 * gt.scale);
+      ctx.scale(0.95 * gt.scale, 0.95 * gt.scale);
+      ctx.fillStyle = isLost ? '#94a3b8' : '#FEF08A';
+      ctx.fill(basePath);
+      ctx.restore();
+    });
+
+    NODES.forEach((node) => {
+      const [nx, ny] = toCanvas([node.x, node.y]);
+      const isThrone = node.id === 'throne';
+      const isTower = node.type === 'tower';
+      const iconScale = gt.scale * (isThrone ? 1.25 : 0.9);
+      const r = (isThrone ? 28 : isTower ? 22 : 18) * gt.scale;
+
+      ctx.save();
+      ctx.translate(nx - 12 * iconScale, ny - 12 * iconScale);
+      ctx.scale(iconScale, iconScale);
+      ctx.fillStyle = isThrone ? '#FDE047' : isTower ? '#FDE68A' : '#FEF08A';
+      ctx.fill(isThrone ? thronePath : isTower ? towerPath : crystalPath);
+      ctx.restore();
+
+      const tagText = `${node.name} +${node.score}`;
+      const fontSize = Math.max(9.5, Math.round(9.8 * gt.scale));
+      ctx.save();
+      ctx.font = `700 ${fontSize}px "Plus Jakarta Sans", "PingFang SC", sans-serif`;
+      const tagW = Math.max(44 * gt.scale, ctx.measureText(tagText).width + 12 * gt.scale);
+      const tagH = 15 * gt.scale;
+      const boxX = nx - tagW / 2;
+      const boxY = ny + r + 8 * gt.scale - tagH / 2;
+      drawRoundedRect(ctx, boxX, boxY, tagW, tagH, 4 * gt.scale);
+      ctx.fillStyle = 'rgba(8, 16, 26, 0.9)';
+      ctx.fill();
+      ctx.strokeStyle = isThrone ? 'rgba(251, 191, 36, 0.5)' : 'rgba(148, 195, 235, 0.3)';
+      ctx.lineWidth = Math.max(1, gt.scale);
+      ctx.stroke();
+
+      ctx.fillStyle = isThrone ? '#FDE047' : '#e2e8f0';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(tagText, nx, boxY + tagH / 2 + 0.5);
+      ctx.restore();
+    });
+  }
 
   // 2. Highlight captured node rings & base ownership
   visiblePlans.forEach((plan) => {
@@ -245,10 +330,22 @@ export function renderExportCanvas(opts: ExportOptions): HTMLCanvasElement {
       ctx.stroke(path2d);
       ctx.restore();
 
-      // Prominent triangle arrowhead with dark border
+      // Mid-route directional chevrons & prominent clearance-offset arrowhead
+      const startEntityId = CELL_TO_ENTITY.get(keyOf(leg.fromCell));
+      const { totalLen, chevrons } = sampleRouteDirectionalMarks(
+        mappedPts,
+        s,
+        startEntityId,
+        leg.targetId,
+      );
+      const arrowPull = getEffectiveArrowPull(leg.targetId, totalLen, metrics.arrowSize, s);
+
       ctx.save();
       if (plan.lostOwnBase) ctx.globalAlpha = 0.35;
-      drawRoundedArrowhead(ctx, tip[0], tip[1], angle, metrics.arrowSize, col);
+      chevrons.forEach((ch) => {
+        drawMidChevron(ctx, ch.x, ch.y, ch.angle, metrics.chevronSize, metrics.chevronStrokeWidth);
+      });
+      drawRoundedArrowhead(ctx, tip[0], tip[1], angle, metrics.arrowSize, arrowPull, col);
       ctx.restore();
 
       if (leg.orderIndex !== null) {
@@ -386,52 +483,53 @@ export function renderExportCanvas(opts: ExportOptions): HTMLCanvasElement {
     ctx.restore();
   });
 
-  // 4. Tribe nameplate labels (clean and legible)
-  BASES.forEach((base) => {
-    const t = tribes[base.id];
-    const label = t?.name?.trim() || (!stitchedCanvas ? `${base.pos}大本营` : '');
-    if (!label) return;
+  // 4. Tribe nameplate labels (vector board only; base screenshots already show in-game names)
+  if (!stitchedCanvas) {
+    BASES.forEach((base) => {
+      const t = tribes[base.id];
+      const label = t?.name?.trim() || `${base.pos}大本营`;
 
-    const [bx, by] = toCanvas([base.x, base.y]);
-    const fontSize = Math.max(12, Math.round(14 * gt.scale));
-    ctx.save();
-    ctx.font = `700 ${fontSize}px "Plus Jakarta Sans", "PingFang SC", sans-serif`;
-    const textW = ctx.measureText(label).width;
-    const padX = Math.round(10 * gt.scale);
-    const boxW = textW + padX * 2 + 12 * gt.scale;
-    const boxH = Math.round(24 * gt.scale);
-    const boxX = Math.max(8, Math.min(mapW - boxW - 8, bx - boxW / 2));
-    const boxY = Math.min(mapH - boxH - 6, by + 26 * gt.scale);
+      const [bx, by] = toCanvas([base.x, base.y]);
+      const fontSize = Math.max(12, Math.round(14 * gt.scale));
+      ctx.save();
+      ctx.font = `700 ${fontSize}px "Plus Jakarta Sans", "PingFang SC", sans-serif`;
+      const textW = ctx.measureText(label).width;
+      const padX = Math.round(10 * gt.scale);
+      const boxW = textW + padX * 2 + 12 * gt.scale;
+      const boxH = Math.round(24 * gt.scale);
+      const boxX = Math.max(8, Math.min(mapW - boxW - 8, bx - boxW / 2));
+      const boxY = Math.min(mapH - boxH - 6, by + 26 * gt.scale);
 
-    drawRoundedRect(ctx, boxX, boxY, boxW, boxH, 6 * gt.scale);
-    ctx.fillStyle = 'rgba(8, 16, 26, 0.88)';
-    ctx.fill();
-    ctx.strokeStyle = t?.color || base.defaultColor;
-    ctx.lineWidth = Math.max(1.2, 1.6 * gt.scale);
-    ctx.stroke();
+      drawRoundedRect(ctx, boxX, boxY, boxW, boxH, 6 * gt.scale);
+      ctx.fillStyle = 'rgba(8, 16, 26, 0.88)';
+      ctx.fill();
+      ctx.strokeStyle = t?.color || base.defaultColor;
+      ctx.lineWidth = Math.max(1.2, 1.6 * gt.scale);
+      ctx.stroke();
 
-    // Color indicator dot
-    ctx.beginPath();
-    ctx.arc(boxX + 10 * gt.scale, boxY + boxH / 2, 4 * gt.scale, 0, Math.PI * 2);
-    ctx.fillStyle = t?.color || base.defaultColor;
-    ctx.fill();
+      // Color indicator dot
+      ctx.beginPath();
+      ctx.arc(boxX + 10 * gt.scale, boxY + boxH / 2, 4 * gt.scale, 0, Math.PI * 2);
+      ctx.fillStyle = t?.color || base.defaultColor;
+      ctx.fill();
 
-    ctx.fillStyle = '#f1f5f9';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(label, boxX + 18 * gt.scale, boxY + boxH / 2 + 0.5);
-    ctx.restore();
-  });
+      ctx.fillStyle = '#f1f5f9';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, boxX + 18 * gt.scale, boxY + boxH / 2 + 0.5);
+      ctx.restore();
+    });
+  }
 
   // 5. Optional Scoreboard Footer (mode === 'scorecard')
   if (mode === 'scorecard' && footerH > 0) {
-    const s = mapW / 1024;
+    const fs = mapW / 1024;
     const fy = mapH;
     ctx.save();
     ctx.fillStyle = '#0b1522';
     ctx.fillRect(0, fy, mapW, footerH);
     ctx.strokeStyle = 'rgba(148, 195, 235, 0.18)';
-    ctx.lineWidth = Math.max(1, 1.5 * s);
+    ctx.lineWidth = Math.max(1, 1.5 * fs);
     ctx.beginPath();
     ctx.moveTo(0, fy + 1);
     ctx.lineTo(mapW, fy + 1);
@@ -439,72 +537,88 @@ export function renderExportCanvas(opts: ExportOptions): HTMLCanvasElement {
 
     const activePlan = plans[activeTribeId];
     const activeInfo = tribes[activeTribeId];
-    const activeName = activeInfo?.name?.trim() || `${BASES.find((b) => b.id === activeTribeId)?.pos || ''}部落`;
+    const activeName =
+      activeInfo?.name?.trim() || `${BASES.find((b) => b.id === activeTribeId)?.pos || ''}部落`;
+    const activePower = formatTribePowerTag(activeInfo?.power);
     const activeColor = activeInfo?.color || '#38BDF8';
 
     // Header row inside scorecard
-    const px = Math.round(28 * s);
-    const topY = fy + Math.round(22 * s);
+    const px = Math.round(28 * fs);
+    const topY = fy + Math.round(22 * fs);
 
     ctx.fillStyle = activeColor;
     ctx.beginPath();
-    ctx.arc(px + 6 * s, topY + 12 * s, 6 * s, 0, Math.PI * 2);
+    ctx.arc(px + 6 * fs, topY + 12 * fs, 6 * fs, 0, Math.PI * 2);
     ctx.fill();
 
     ctx.fillStyle = '#f8fafc';
-    ctx.font = `800 ${Math.round(20 * s)}px "Plus Jakarta Sans", "PingFang SC", sans-serif`;
+    ctx.font = `800 ${Math.round(20 * fs)}px "Plus Jakarta Sans", "PingFang SC", sans-serif`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
-    const activeScoreLabel = activePlan?.lostOwnBase
-      ? '0 分 (失守)'
-      : `${activePlan?.score ?? 10} 分`;
-    ctx.fillText(`${activeName} · 预测总得分 ${activeScoreLabel}`, px + 20 * s, topY);
+    const activeScoreLabel = `${activePlan?.score ?? 10} 分`;
+    const activeHeading = `${activeName}${activePower ? ` (${activePower})` : ''} · 预测总得分 ${activeScoreLabel}`;
+    ctx.fillText(activeHeading, px + 20 * fs, topY);
 
     const bd = activePlan?.breakdown;
     const detailText = bd
       ? `大本营 ×${bd.basesCount} (${bd.basesScore}分)  ·  哨塔 ×${bd.crystalsCount} (${bd.crystalsScore}分)  ·  要塞 ×${bd.towersCount} (${bd.towersScore}分)  ·  冰封王座 ×${bd.throneCount} (${bd.throneScore}分)`
       : '';
     ctx.fillStyle = '#94a3b8';
-    ctx.font = `500 ${Math.round(14 * s)}px "Plus Jakarta Sans", "PingFang SC", sans-serif`;
-    ctx.fillText(detailText, px + 20 * s, topY + Math.round(30 * s));
+    ctx.font = `500 ${Math.round(14 * fs)}px "Plus Jakarta Sans", "PingFang SC", sans-serif`;
+    ctx.fillText(detailText, px + 20 * fs, topY + Math.round(30 * fs));
 
     // Multi-tribe summary columns
-    const gridStartY = topY + Math.round(64 * s);
-    const colW = (mapW - px * 2 - 20 * s) / 2;
+    const gridStartY = topY + Math.round(64 * fs);
+    const colW = (mapW - px * 2 - 20 * fs) / 2;
     plannedTribesList.slice(0, 8).forEach((pl, idx) => {
       const colIdx = idx % 2;
       const rowIdx = Math.floor(idx / 2);
-      const rx = px + colIdx * (colW + 20 * s);
-      const ry = gridStartY + rowIdx * Math.round(32 * s);
+      const rx = px + colIdx * (colW + 20 * fs);
+      const ry = gridStartY + rowIdx * Math.round(32 * fs);
       const t = tribes[pl.tribeId];
       const baseMeta = BASES.find((b) => b.id === pl.tribeId);
       const nm = t?.name?.trim() || `${baseMeta?.pos || ''}部落`;
+      const pwrTag = formatTribePowerTag(t?.power);
       const tc = t?.color || baseMeta?.defaultColor || '#94a3b8';
 
       ctx.fillStyle = 'rgba(22, 37, 54, 0.85)';
-      drawRoundedRect(ctx, rx, ry, colW, Math.round(26 * s), 6 * s);
+      drawRoundedRect(ctx, rx, ry, colW, Math.round(26 * fs), 6 * fs);
       ctx.fill();
 
       ctx.fillStyle = tc;
       ctx.beginPath();
-      ctx.arc(rx + 12 * s, ry + 13 * s, 4.5 * s, 0, Math.PI * 2);
+      ctx.arc(rx + 12 * fs, ry + 13 * fs, 4.5 * fs, 0, Math.PI * 2);
       ctx.fill();
 
-      const scoreText = pl.lostOwnBase ? '0 分 (失守)' : `${pl.score} 分`;
-      ctx.font = `700 ${Math.round(13 * s)}px "JetBrains Mono", sans-serif`;
+      const scoreText = `${pl.score} 分`;
+      ctx.font = `700 ${Math.round(13 * fs)}px "JetBrains Mono", sans-serif`;
       const scoreW = ctx.measureText(scoreText).width;
-      const maxNameW = Math.max(40, colW - 24 * s - scoreW - 18 * s);
+      const powerText = pwrTag ? ` ${pwrTag}` : '';
+      let powerW = 0;
+      if (powerText) {
+        ctx.font = `500 ${Math.round(11 * fs)}px "JetBrains Mono", sans-serif`;
+        powerW = ctx.measureText(powerText).width + 4 * fs;
+      }
+      const maxNameW = Math.max(40, colW - 24 * fs - scoreW - powerW - 18 * fs);
 
       ctx.fillStyle = '#e2e8f0';
-      ctx.font = `600 ${Math.round(13 * s)}px "Plus Jakarta Sans", "PingFang SC", sans-serif`;
+      ctx.font = `600 ${Math.round(13 * fs)}px "Plus Jakarta Sans", "PingFang SC", sans-serif`;
       ctx.textBaseline = 'middle';
       ctx.textAlign = 'left';
-      ctx.fillText(truncateCanvasText(ctx, `${idx + 1}. ${nm}`, maxNameW), rx + 24 * s, ry + 13 * s);
+      const drawnName = truncateCanvasText(ctx, `${idx + 1}. ${nm}`, maxNameW);
+      ctx.fillText(drawnName, rx + 24 * fs, ry + 13 * fs);
 
-      ctx.fillStyle = pl.lostOwnBase ? '#fb7185' : tc;
-      ctx.font = `700 ${Math.round(13 * s)}px "JetBrains Mono", sans-serif`;
+      if (powerText) {
+        const drawnNameW = ctx.measureText(drawnName).width;
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = `500 ${Math.round(11 * fs)}px "JetBrains Mono", sans-serif`;
+        ctx.fillText(powerText, rx + 24 * fs + drawnNameW + 2 * fs, ry + 13.5 * fs);
+      }
+
+      ctx.fillStyle = pl.lostOwnBase ? '#94a3b8' : tc;
+      ctx.font = `700 ${Math.round(13 * fs)}px "JetBrains Mono", sans-serif`;
       ctx.textAlign = 'right';
-      ctx.fillText(scoreText, rx + colW - 12 * s, ry + 13 * s);
+      ctx.fillText(scoreText, rx + colW - 12 * fs, ry + 13 * fs);
     });
 
     ctx.restore();
@@ -541,14 +655,23 @@ export function buildTextReportSummary(
 ): string {
   const activePlan = plans[activeTribeId];
   const activeName = getEntityLabel(activeTribeId, tribes);
+  const activePower = formatTribePowerTag(tribes[activeTribeId]?.power);
   const lines: string[] = [];
 
-  lines.push(`【冰封王座战术规划】${activeName} · 预测总分 ${activePlan?.lostOwnBase ? '0 (失守)' : `${activePlan?.score ?? 10} 分`}`);
+  lines.push(
+    `【冰封王座战术规划】${activeName}${activePower ? ` (${activePower})` : ''} · 预测总分 ${activePlan?.score ?? 10} 分`,
+  );
 
   const targetPlans = includeAllTribes
     ? Object.values(plans)
         .filter((p) => p.legs.length > 0)
-        .sort((a, b) => (a.tribeId === activeTribeId ? -1 : b.tribeId === activeTribeId ? 1 : b.score - a.score))
+        .sort((a, b) =>
+          a.tribeId === activeTribeId
+            ? -1
+            : b.tribeId === activeTribeId
+              ? 1
+              : compareTribePlans(a, b, tribes),
+        )
     : activePlan
       ? [activePlan]
       : [];
@@ -556,7 +679,8 @@ export function buildTextReportSummary(
   targetPlans.forEach((plan) => {
     if (plan.legs.length === 0) return;
     const tName = getEntityLabel(plan.tribeId, tribes);
-    lines.push(`\n▸ ${tName} 推进路线：`);
+    const pwr = formatTribePowerTag(tribes[plan.tribeId]?.power);
+    lines.push(`\n▸ ${tName}${pwr ? ` (${pwr})` : ''} 推进路线：`);
     plan.legs.forEach((leg) => {
       const targetName = leg.targetId
         ? getEntityLabel(leg.targetId, tribes)
@@ -572,11 +696,12 @@ export function buildTextReportSummary(
     });
   });
 
-  const ranked = Object.values(plans).sort((a, b) => b.score - a.score);
+  const ranked = Object.values(plans).sort((a, b) => compareTribePlans(a, b, tribes));
   lines.push('\n▸ 全场部落积分预测：');
   ranked.forEach((pl, idx) => {
     const nm = getEntityLabel(pl.tribeId, tribes);
-    lines.push(`  ${idx + 1}. ${nm}：${pl.lostOwnBase ? '0 分 (失守)' : `${pl.score} 分`}`);
+    const pwr = formatTribePowerTag(tribes[pl.tribeId]?.power);
+    lines.push(`  ${idx + 1}. ${nm}${pwr ? ` (${pwr})` : ''}：${pl.score} 分`);
   });
 
   return lines.join('\n');

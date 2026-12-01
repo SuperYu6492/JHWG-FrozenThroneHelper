@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { Trash2, X } from 'lucide-react';
 import {
   BASE_MAP,
@@ -23,6 +23,23 @@ export const RemoveStepModal: React.FC<RemoveStepModalProps> = ({
   onCancel,
   onConfirm,
 }) => {
+  useEffect(() => {
+    if (!step) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onCancel();
+      } else if (e.key === 'Enter') {
+        const target = e.target as HTMLElement | null;
+        if (target?.tagName === 'BUTTON') return;
+        e.preventDefault();
+        onConfirm();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [step, onCancel, onConfirm]);
+
   if (!step) return null;
 
   const isNode = step.kind === 'node' && Boolean(step.targetId);

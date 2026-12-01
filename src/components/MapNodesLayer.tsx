@@ -192,17 +192,7 @@ export const MapNodesLayer: React.FC<MapNodesLayerProps> = ({
               <g data-entity-id={base.id} className="cursor-pointer">
                 <circle r={r + 4 * s} fill="transparent" stroke="none" />
 
-                {isLost && !isConflictNode && (
-                  <circle
-                    r={r + 2.5 * s}
-                    fill="rgba(244, 63, 94, 0.14)"
-                    stroke="#FB7185"
-                    strokeWidth={2 * s}
-                    strokeDasharray={`${4 * s} ${3 * s}`}
-                  />
-                )}
-
-                {hasHoverConflict && !isConflictNode && !showFloatingRing && !isLost && (
+                {hasHoverConflict && !isConflictNode && !showFloatingRing && (
                   <circle
                     r={r + 2 * s}
                     fill={`${col}1c`}
@@ -246,33 +236,9 @@ export const MapNodesLayer: React.FC<MapNodesLayerProps> = ({
                     </g>
                   </g>
                 )}
-
-                {isLost && (
-                  <g transform={`translate(${-r * 0.78}, ${-r * 0.78})`}>
-                    <rect
-                      x={-16 * s}
-                      y={-8 * s}
-                      width={32 * s}
-                      height={16 * s}
-                      rx={4 * s}
-                      fill="#9F1239"
-                      stroke="#FFE4E6"
-                      strokeWidth={1.2 * s}
-                    />
-                    <text
-                      textAnchor="middle"
-                      dominantBaseline="central"
-                      fill="#FFF1F2"
-                      fontSize={9 * s}
-                      fontWeight="800"
-                    >
-                      失守
-                    </text>
-                  </g>
-                )}
               </g>
 
-              {(info?.name?.trim() || !stitchedUrl || isLost) && (
+              {!stitchedUrl && (
                 <g transform={`translate(0, ${r + 14 * s})`}>
                   <rect
                     x={-labelBoxW / 2}
@@ -281,13 +247,13 @@ export const MapNodesLayer: React.FC<MapNodesLayerProps> = ({
                     height={22 * s}
                     rx={5 * s}
                     fill="rgba(8, 16, 26, 0.9)"
-                    stroke={isLost ? '#FB7185' : col}
+                    stroke={col}
                     strokeWidth={1.3 * s}
                   />
                   <text
                     textAnchor="middle"
                     dominantBaseline="central"
-                    fill={isLost ? '#FDA4AF' : '#f1f5f9'}
+                    fill="#f1f5f9"
                     fontSize={labelFontSize}
                     fontWeight="700"
                   >

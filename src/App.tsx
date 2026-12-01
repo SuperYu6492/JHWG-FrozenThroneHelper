@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Download, Eye, EyeOff } from 'lucide-react';
 import {
   DetectedTribeHint,
@@ -6,10 +6,16 @@ import {
   StitchParams,
   analyzeTribesFromStitched,
 } from './utils/imageStitcher';
+import {
+  getOcrPreloadState,
+  recognizeAllTribeNames,
+  startOcrAutoPreloader,
+} from './utils/tribeOcr';
 import { usePlannerStore } from './hooks/usePlannerStore';
 import { StitchWorkspace } from './components/StitchWorkspace';
 import { PlannerCanvas } from './components/PlannerCanvas';
 import { ScorePanel } from './components/ScorePanel';
+import { AutoOcrStatus } from './components/TribeListPanel';
 import { ExportModal } from './components/ExportModal';
 import { ConflictModal } from './components/ConflictModal';
 import { RemoveStepModal } from './components/RemoveStepModal';
@@ -39,8 +45,14 @@ export default function App() {
   const [stitchedUrl, setStitchedUrl] = useState<string | null>(null);
   const [stitchedSize, setStitchedSize] = useState<{ w: number; h: number } | null>(null);
   const [tribeHints, setTribeHints] = useState<Record<string, DetectedTribeHint>>({});
+  const [autoOcrStatus, setAutoOcrStatus] = useState<AutoOcrStatus | null>(null);
+  const autoOcrRunRef = useRef<number>(0);
 
   const store = usePlannerStore(() => setExportOpen(false));
+
+  useEffect(() => {
+    return startOcrAutoPreloader();
+  }, []);
 
   const handleCompleteStitch = (canvas: HTMLCanvasElement, gt: GridTransform) => {
     const url = canvas.toDataURL('image/png');
@@ -57,6 +69,32 @@ export default function App() {
     setTribeHints(hintMap);
     store.applyDetectedTribes(detected);
     setWorkspaceTab('plan');
+
+    // Automatically recognize tribe names in background right after cropping
+    const runId = ++autoOcrRunRef.current;
+    const ocrState = getOcrPreloadState();
+    const canAttemptOcr =
+      ocrState.cached || typeof navigator === 'undefined' || navigator.onLine !== false;
+    if (canAttemptOcr) {
+      setAutoOcrStatus({ running: true, done: 0, total: detected.length || 8 });
+      void recognizeAllTribeNames(hintMap, canvas, gt, (done, total, baseId, name) => {
+        if (autoOcrRunRef.current !== runId) return;
+        setAutoOcrStatus({ running: true, done, total });
+        if (name) {
+          store.fillTribeNameIfEmpty(baseId, name);
+        }
+      })
+        .catch(() => {
+          // Silent fallback to manual entry when offline or CDN unreachable
+        })
+        .finally(() => {
+          if (autoOcrRunRef.current === runId) {
+            setAutoOcrStatus(null);
+          }
+        });
+    } else {
+      setAutoOcrStatus(null);
+    }
   };
 
   const handleSkipToPlanner = () => {
@@ -141,6 +179,7 @@ export default function App() {
       <main className="relative flex min-h-0 flex-1 overflow-hidden">
         <div className={workspaceTab === 'stitch' ? 'h-full w-full' : 'hidden'}>
           <StitchWorkspace
+            visible={workspaceTab === 'stitch'}
             leftSrc={leftSrc}
             rightSrc={rightSrc}
             stitchParams={stitchParams}
@@ -156,7 +195,7 @@ export default function App() {
           />
         </div>
 
-        <div className={workspaceTab === 'plan' ? 'flex h-full w-full pb-14 lg:pb-0' : 'hidden'}>
+        <div className={workspaceTab === 'plan' ? 'flex h-full min-h-0 w-full pb-14 lg:pb-0' : 'hidden'}>
           <div className="relative min-w-0 flex-1">
             <PlannerCanvas
               visible={workspaceTab === 'plan'}
@@ -191,6 +230,9 @@ export default function App() {
             canUndo={store.canUndo}
             canRedo={store.canRedo}
             presets={store.presets}
+            planLoadSeq={store.planLoadSeq}
+            hasGlobalConflicts={store.globalConflicts.length > 0}
+            autoOcrStatus={autoOcrStatus}
             onSelectActiveTribe={store.selectActiveTribe}
             onUpdateTribe={store.updateTribe}
             onSetMineTribe={store.setMineTribe}
